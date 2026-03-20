@@ -1,0 +1,192 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: creditkarma-sre-slos
+  namespace: monitoring
+  labels:
+    app: creditkarma-sre
+    team: sre-platform
+spec:
+  groups:
+
+    # ─── SLO: API Availability (99.95% — 140M+ members) ────────────────────────
+    - name: creditkarma.platform.slo.availability
+      interval: 30s
+      rules:
+
+        # 5-minute window error rate recording rule
+        - record: creditkarma:request_success_rate:5m
+          expr: |
+            sum(rate(http_requests_total{job="creditkarma-api", code!~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{job="creditkarma-api"}[5m]))
+
+        # 30-day error budget remaining
+        - record: creditkarma:error_budget_remaining:30d
+          expr: |
+            1 - (
+              1 - sum(rate(http_requests_total{job="creditkarma-api", code=~"5.."}[30d]))
+                  / sum(rate(http_requests_total{job="creditkarma-api"}[30d]))
+            ) / (1 - 0.9995)
+
+        # Error budget burn rate (1h window)
+        - record: creditkarma:error_budget_burn_rate:1h
+          expr: |
+            (
+              1 - sum(rate(http_requests_total{job="creditkarma-api", code!~"5.."}[1h]))
+                  / sum(rate(http_requests_total{job="creditkarma-api"}[1h]))
+            ) / (1 - 0.9995)
+
+        # ALERT: Critical burn rate — 14× for 5 min (page immediately)
+        - alert: CreditKarmaAPIErrorBudgetCritical
+          expr: creditkarma:error_budget_burn_rate:1h > 14
+          for: 5m
+          labels:
+            severity: critical
+            team: sre-platform
+            slo: api_availability
+          annotations:
+            summary: "Credit Karma API burning error budget at critical rate"
+            description: "Burn rate {{ $value | printf \"%.1f\" }}× (threshold 14×). 99.95% SLO at risk. Page on-call immediately."
+            runbook_url: "https://runbooks.creditkarma.internal/sre/api-error-budget-critical"
+
+        # ALERT: Warning burn rate — 6× for 30 min
+        - alert: CreditKarmaAPIErrorBudgetWarning
+          expr: creditkarma:error_budget_burn_rate:1h > 6
+          for: 30m
+          labels:
+            severity: warning
+            team: sre-platform
+            slo: api_availability
+          annotations:
+            summary: "Credit Karma API error budget burn rate elevated"
+            description: "Burn rate {{ $value | printf \"%.1f\" }}× (threshold 6×). Monitor for escalation."
+
+    # ─── SLO: Cloud SQL MySQL Availability & Latency ────────────────────────────
+    - name: creditkarma.cloudsql.slo
+      interval: 30s
+      rules:
+
+        # Cloud SQL replication lag recording rule
+        - record: creditkarma:cloudsql_replica_lag_seconds:5m
+          expr: |
+            avg(cloudsql_replica_lag_seconds{instance=~".*mysql-replica.*"})
+
+        # Cloud SQL connection utilisation
+        - record: creditkarma:cloudsql_connection_utilisation:5m
+          expr: |
+            avg(cloudsql_connections{instance=~".*mysql-primary.*"})
+            / avg(cloudsql_max_connections{instance=~".*mysql-primary.*"})
+
+        # ALERT: Replication lag > 30s (data loss risk)
+        - alert: CloudSQLReplicationLagHigh
+          expr: creditkarma:cloudsql_replica_lag_seconds:5m > 30
+          for: 5m
+          labels:
+            severity: critical
+            team: sre-platform
+            component: cloud-sql-mysql
+          annotations:
+            summary: "Cloud SQL MySQL replica lag exceeds 30 seconds"
+            description: "Replica lag is {{ $value | printf \"%.0f\" }}s. Risk of data loss if primary fails. Check binary log and network throughput."
+            runbook_url: "https://runbooks.creditkarma.internal/sre/cloudsql-replication-lag"
+
+        # ALERT: Replica lag > 5s (warning)
+        - alert: CloudSQLReplicationLagWarning
+          expr: creditkarma:cloudsql_replica_lag_seconds:5m > 5
+          for: 10m
+          labels:
+            severity: warning
+            team: sre-platform
+            component: cloud-sql-mysql
+          annotations:
+            summary: "Cloud SQL MySQL replica lag elevated"
+            description: "Replica lag {{ $value | printf \"%.0f\" }}s — investigate write throughput on primary."
+
+        # ALERT: Connection pool exhaustion
+        - alert: CloudSQLConnectionPoolExhausted
+          expr: creditkarma:cloudsql_connection_utilisation:5m > 0.85
+          for: 5m
+          labels:
+            severity: warning
+            team: sre-platform
+            component: cloud-sql-mysql
+          annotations:
+            summary: "Cloud SQL connection pool {{ $value | printf \"%.0f\" }}% utilised"
+            description: "Connection exhaustion imminent. Scale connection pooling or investigate connection leaks."
+
+        # ALERT: Primary not available
+        - alert: CloudSQLPrimaryDown
+          expr: cloudsql_up{instance=~".*mysql-primary.*"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            team: sre-platform
+            component: cloud-sql-mysql
+          annotations:
+            summary: "Cloud SQL MySQL primary instance down"
+            description: "Primary instance unreachable. HA failover should initiate automatically. MTTR target: < 2 min."
+
+    # ─── Platform Pod Availability SLO ──────────────────────────────────────────
+    - name: creditkarma.platform.pod.availability
+      interval: 60s
+      rules:
+
+        - record: creditkarma:pod_availability_ratio:5m
+          expr: |
+            sum(kube_pod_status_ready{namespace="creditkarma", condition="true"})
+            / sum(kube_pod_status_ready{namespace="creditkarma"})
+
+        - alert: PlatformPodAvailabilityLow
+          expr: creditkarma:pod_availability_ratio:5m < 0.90
+          for: 5m
+          labels:
+            severity: critical
+            team: sre-platform
+          annotations:
+            summary: "Platform pod availability below 90%"
+            description: "Only {{ $value | printf \"%.0f\" }}% of Credit Karma platform pods ready. Investigate CrashLoopBackOff or OOMKilled events."
+
+    # ─── MTTR Tracking (Incident-Driven) ────────────────────────────────────────
+    - name: creditkarma.sre.mttr
+      interval: 60s
+      rules:
+
+        # Track open incidents by severity
+        - record: creditkarma:open_incidents:by_severity
+          expr: |
+            sum by (severity) (
+              ALERTS{alertstate="firing", team="sre-platform"}
+            )
+
+        # P1 incident duration tracking
+        - alert: P1IncidentMTTRBreached
+          expr: |
+            (time() - ALERTS{alertstate="firing", severity="critical", team="sre-platform"})
+            > 1800
+          labels:
+            severity: critical
+            team: sre-platform
+          annotations:
+            summary: "P1 incident open for > 30 minutes (MTTR target breached)"
+            description: "Critical incident has been open for {{ $value | printf \"%.0f\" }}s. MTTR target is 30 min. Escalate to engineering lead."
+
+    # ─── Toil Tracking (SRE Toil Reduction) ─────────────────────────────────────
+    - name: creditkarma.sre.toil
+      interval: 60s
+      rules:
+
+        # Proportion of manual vs automated on-call actions
+        - record: creditkarma:toil_ratio:7d
+          expr: |
+            sum(increase(oncall_manual_action_total[7d]))
+            / (sum(increase(oncall_manual_action_total[7d])) + sum(increase(oncall_automated_action_total[7d])))
+
+        - alert: ToilRatioHigh
+          expr: creditkarma:toil_ratio:7d > 0.30
+          labels:
+            severity: warning
+            team: sre-platform
+          annotations:
+            summary: "Toil ratio > 30% for past 7 days"
+            description: "{{ $value | printf \"%.0f\" }}% of on-call actions are manual. Target: < 30%. Prioritise automation backlog."
